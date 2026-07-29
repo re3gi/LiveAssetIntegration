@@ -7,4 +7,5 @@
 
 #define VMA_IMPLEMENTATION
 #define VMA_EXTERNAL_MEMORY 1
+#include <cstdio>
 #include "vk_mem_alloc.h"
