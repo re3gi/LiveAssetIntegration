@@ -87,50 +87,6 @@ def main():
         torch_dtype=torch.float16
     ).to("cuda")
 
-    prompt = "a clean flat 2D vector icon of a coffee cup, solid green background, minimal design, crisp edges, sticker style"
-    print(f"[AI-PRODUCER] Generating image: {prompt}")
-    
-    # Generate directly into memory
-    start_time = time.time()
-    image = pipe(
-        prompt, 
-        negative_prompt="shadows, gradients, photorealistic, 3d, rendering, blurry, noise, textured background", 
-        num_inference_steps=25,
-        guidance_scale=8.0
-    ).images[0]
-    
-    # Downsample trick for pixel art!
-    pixel_img = image.resize((64, 64), Image.Resampling.NEAREST)
-    final_img = pixel_img.resize((512, 512), Image.Resampling.NEAREST)
-    
-    # Force RGBA
-    final_img = final_img.convert("RGBA")
-    print(f"[AI-PRODUCER] Generation finished in {time.time() - start_time:.2f}s")
-    
-    # Convert PIL Image to raw C bytes
-    raw_bytes = final_img.tobytes()
-    c_pixels = (ctypes.c_uint8 * len(raw_bytes)).from_buffer_copy(raw_bytes)
-    
-    print("[AI-PRODUCER] Uploading raw RGBA pixels directly to Vulkan GPU Memory (Zero-copy export)...")
-    exported_asset = LaiExportedAsset()
-    res = lib.lai_producer_export_rgba(
-        producer_ptr,
-        c_pixels,
-        final_img.width,
-        final_img.height,
-        b"pixel_coffee_0",
-        ctypes.byref(exported_asset)
-    )
-    if res != 0:
-        print(f"Failed to export RGBA to Vulkan: {res}")
-        return
-
-    print(f"[AI-PRODUCER] Exported successfully! Memory FD: {exported_asset.memory_fd}, Sync FD: {exported_asset.semaphore_fd}")
-
-    # ────────────────────────────────────────────────────────────
-    # 3. Serve via IPC
-    # ────────────────────────────────────────────────────────────
-    
     print("[AI-PRODUCER] Starting Unix Socket IPC Server...")
     server_ptr = ctypes.c_void_p()
     socket_path = b"/tmp/lai_asset_bridge.sock"
@@ -144,12 +100,60 @@ def main():
         print(f"Failed to create IPC server: {res}")
         return
 
-    print(f"[AI-PRODUCER] Waiting for game engine consumer to connect on {socket_path.decode()}...")
+    print("[AI-PRODUCER] Persistent Generation Server Online. Waiting for Engine...")
     
-    client_fd = ctypes.c_int()
-    res = lib.lai_ipc_server_accept(server_ptr, ctypes.byref(client_fd))
-    if res == 0:
-        print("[AI-PRODUCER] Consumer connected! Sending GPU Memory FDs via SCM_RIGHTS...")
+    while True:
+        client_fd = ctypes.c_int()
+        res = lib.lai_ipc_server_accept(server_ptr, ctypes.byref(client_fd))
+        if res != 0:
+            continue
+            
+        print("[AI-PRODUCER] Engine connected! Waiting for prompt...")
+        
+        req_msg = LaiMessage()
+        res = lib.lai_ipc_recv_response(client_fd.value, ctypes.byref(req_msg))
+        if res != 0 or req_msg.type != 4: # 4 = LAI_MSG_ASSET_REQUEST
+            print("[AI-PRODUCER] Client disconnected without sending a valid request.")
+            os.close(client_fd.value)
+            continue
+            
+        prompt = req_msg.descriptor.asset_id.decode('utf-8', errors='ignore').strip('\x00')
+        print(f"[AI-PRODUCER] Received Prompt: {prompt}")
+        
+        # Generate directly into memory
+        start_time = time.time()
+        image = pipe(
+            prompt, 
+            negative_prompt="shadows, gradients, photorealistic, 3d, rendering, blurry, noise, textured background", 
+            num_inference_steps=25,
+            guidance_scale=8.0
+        ).images[0]
+        
+        # Downsample trick for pixel art!
+        pixel_img = image.resize((64, 64), Image.Resampling.NEAREST)
+        final_img = pixel_img.resize((512, 512), Image.Resampling.NEAREST)
+        final_img = final_img.convert("RGBA")
+        print(f"[AI-PRODUCER] Generation finished in {time.time() - start_time:.2f}s")
+        
+        # Convert PIL Image to raw C bytes
+        raw_bytes = final_img.tobytes()
+        c_pixels = (ctypes.c_uint8 * len(raw_bytes)).from_buffer_copy(raw_bytes)
+        
+        exported_asset = LaiExportedAsset()
+        res = lib.lai_producer_export_rgba(
+            producer_ptr,
+            c_pixels,
+            final_img.width,
+            final_img.height,
+            prompt.encode('utf-8')[:63],
+            ctypes.byref(exported_asset)
+        )
+        if res != 0:
+            print(f"Failed to export RGBA to Vulkan: {res}")
+            os.close(client_fd.value)
+            continue
+            
+        print(f"[AI-PRODUCER] Exported successfully! Memory FD: {exported_asset.memory_fd}")
         
         # Prepare message
         msg = LaiMessage()
@@ -161,21 +165,18 @@ def main():
         
         res = lib.lai_ipc_send_asset(client_fd.value, ctypes.byref(msg), fd_array, 2)
         if res == 0:
-            print("[AI-PRODUCER] FDs sent to consumer! Waiting for ACK...")
             resp = LaiMessage()
             lib.lai_ipc_recv_response(client_fd.value, ctypes.byref(resp))
-            print(f"[AI-PRODUCER] Received response type: {resp.type} (2=ACK, 3=NACK)")
         
         # Close our duplicated FDs since sendmsg copied them to the kernel
         os.close(fd_array[0])
         os.close(fd_array[1])
-        
         os.close(client_fd.value)
-    
-    # Cleanup
-    lib.lai_producer_release_asset(producer_ptr, ctypes.byref(exported_asset))
-    lib.lai_producer_destroy(producer_ptr)
-    print("[AI-PRODUCER] Shutdown cleanly.")
+        
+        # Cleanup the VMA allocation for this asset after passing it off
+        # Wait, if we release it immediately, the engine might not have imported it? 
+        # The consumer wait_ready ensures it's imported!
+        lib.lai_producer_release_asset(producer_ptr, ctypes.byref(exported_asset))
 
 if __name__ == "__main__":
     main()
